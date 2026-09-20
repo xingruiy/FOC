@@ -1,6 +1,7 @@
 #include "encoder/encoder.h"
 #include "common/settings.h"
 #include "main.h"
+#include <math.h>
 
 extern I2C_HandleTypeDef hi2c1;
 
@@ -17,6 +18,10 @@ extern I2C_HandleTypeDef hi2c1;
 static bool     s_ok;
 static float    s_angle_deg, s_speed_dps;
 static int32_t  s_turns;
+/* Position the caller has declared to be 0. The raw TMAG angle at power-on is
+ * wherever the magnet happens to sit, so without this every absolute position
+ * (and anything bounded by one, like the arm travel limit) is meaningless. */
+static float    s_zero_deg;
 static uint8_t  s_variant;              /* DEVICE_ID VER: 1=A1, 2=A2, 0=unknown */
 static uint8_t  s_magnitude;
 static uint32_t s_err_count, s_consec_err;
@@ -106,15 +111,36 @@ void encoder_poll(void)
     s_speed_dps += ENC_SPEED_LPF_ALPHA * (d / dt - s_speed_dps);
 }
 
+static float raw_total_deg(void)
+{
+    return (float)s_turns * 360.0f + s_angle_deg;
+}
+
 bool     encoder_is_ok(void)         { return s_ok; }
-float    encoder_get_angle_deg(void) { return s_angle_deg; }
-float    encoder_get_total_deg(void) { return (float)s_turns * 360.0f + s_angle_deg; }
-int32_t  encoder_get_turns(void)     { return s_turns; }
+float    encoder_get_total_deg(void) { return raw_total_deg() - s_zero_deg; }
 float    encoder_get_speed_dps(void) { return s_speed_dps; }
 uint8_t  encoder_get_magnitude(void) { return s_magnitude; }
 uint8_t  encoder_get_variant(void)   { return s_variant; }
 uint32_t encoder_get_err_count(void) { return s_err_count; }
-void     encoder_reset_turns(void)   { s_turns = 0; }
+float    encoder_get_zero_deg(void)  { return s_zero_deg; }
+void     encoder_zero(void)          { s_zero_deg = raw_total_deg(); }
+void     encoder_set_absolute(void)  { s_zero_deg = 0.0f; }
+
+/* Angle and turns are the zero-relative position split into whole turns plus
+ * a remainder in [0, 360), so turns*360 + angle == encoder_get_total_deg()
+ * however the caller reassembles them. */
+float encoder_get_angle_deg(void)
+{
+    float rel = encoder_get_total_deg();
+    float ang = rel - floorf(rel / 360.0f) * 360.0f;
+    /* floorf keeps this in [0, 360), but rounding at the seam can land on 360 */
+    return (ang >= 360.0f) ? 0.0f : ang;
+}
+
+int32_t encoder_get_turns(void)
+{
+    return (int32_t)floorf(encoder_get_total_deg() / 360.0f);
+}
 
 void encoder_diagnose(encoder_diag_t *diag)
 {

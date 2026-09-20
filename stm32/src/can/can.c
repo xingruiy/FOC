@@ -128,6 +128,10 @@ static void can_dispatch(uint32_t id, const uint8_t *d)
         case CAN_OP_CAL_ADC:     can_run_cal_adc();                 break;
         case CAN_OP_HCAL:        can_run_hcal();                    break;
         case CAN_OP_ARM_OFF:     arm_pos_stop();                    break;
+        /* moving the origin under a running position loop would step its
+         * error by the whole offset, so both are refused while it is active */
+        case CAN_OP_ENC_ZERO:    if (!arm_pos_is_active()) encoder_zero();         break;
+        case CAN_OP_ENC_ABS:     if (!arm_pos_is_active()) encoder_set_absolute(); break;
         }
         break;
     case CAN_ID_SET_IQ:
@@ -140,9 +144,14 @@ static void can_dispatch(uint32_t id, const uint8_t *d)
             foc_set_speed_ref(RPM_TO_OMEGA_E((float)v));
         }
         break;
-    case CAN_ID_SET_ARM_POS:
-        arm_pos_set_target_deg((float)get32(d) / ARM_POS_CMD_SCALE);
+    case CAN_ID_SET_ARM_POS: {
+        /* b0..3 target centideg, b4..5 speed cap in motor RPM. can_poll()
+         * zeroes the frame buffer, so a 4-byte frame asks for the default. */
+        int16_t rpm = (int16_t)((uint16_t)d[4] | ((uint16_t)d[5] << 8));
+        arm_pos_set_target((float)get32(d) / ARM_POS_CMD_SCALE,
+                           (float)rpm / ARM_POS_RPM_SCALE);
         break;
+    }
     }
 }
 
@@ -198,10 +207,12 @@ static void can_send_arm_status(void)
     uint8_t b[8] = {0};
     b[0] = (uint8_t)arm_pos_get_status();
     b[1] = (uint8_t)((arm_pos_is_active() ? 1u : 0u) |
-                     (encoder_is_ok() ? 2u : 0u));
+                     (encoder_is_ok() ? 2u : 0u) |
+                     (arm_pos_get_status() == ARM_POS_REACHED ? 4u : 0u));
     put16(&b[2], (uint16_t)sat16(arm_pos_get_target_deg() * ARM_POS_TLM_SCALE));
     put16(&b[4], (uint16_t)sat16(encoder_get_total_deg() * ARM_POS_TLM_SCALE));
-    put16(&b[6], (uint16_t)sat16(arm_pos_get_output_rpm() * ARM_POS_TLM_SCALE));
+    /* raw motor RPM: the arm-side equivalent needs a ratio nobody has yet */
+    put16(&b[6], (uint16_t)sat16(arm_pos_get_output_rpm() * ARM_POS_RPM_SCALE));
     can_tx(CAN_ID_ARM_STATUS, b);
 }
 

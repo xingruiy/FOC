@@ -76,10 +76,12 @@ static void cmd_help(void)
 #endif
         "  enc         TMAG5273 external angle encoder status\r\n"
         "  enc diag    probe TMAG address, IDs, I2C errors, and bus levels\r\n"
-        "  enc rst     zero the encoder turn counter\r\n"
-        "  apos <deg>  TMAG arm position PID target (absolute total degrees)\r\n"
+        "  enc zero    call the present position 0 (apos targets are relative to it)\r\n"
+        "  enc abs     drop the zero mark, report the raw position\r\n"
+        "  apos <deg> [rpm] arm position target (arm deg, motor-RPM cap)\r\n"
         "  apos off    disable arm position PID\r\n"
-        "  apk/aki/akd [v] get/set arm position PID gains\r\n"
+        "  apk/aki/akd [v] get/set arm position PID gains (motor RPM per deg)\r\n"
+        "  arat        mark a reduction measurement; arat <rpm> closes it\r\n"
         "  en          enable FOC (MOE on; refused while fault latched)\r\n"
         "  dis         disable FOC (MOE off)\r\n"
         "  iq <A>      set Iq reference in amperes (negative = reverse)\r\n"
@@ -249,35 +251,58 @@ static void cmd_enc(const char *arg)
             cli_print("  diagnosis: address and manufacturer ID are good\r\n");
         return;
     }
-    if (arg && !strcmp(arg, "rst")) {
+    /* "rst" kept as the old name for the same thing */
+    if (arg && (!strcmp(arg, "zero") || !strcmp(arg, "rst"))) {
         if (arm_pos_is_active()) {
             cli_print("  error: arm position PID active (apos off first)\r\n");
             return;
         }
-        encoder_reset_turns();
-        cli_print("  encoder turn counter zeroed\r\n");
+        encoder_zero();
+        cli_printf("  encoder zeroed here (raw %.2f deg is now 0)\r\n",
+                   (double)encoder_get_zero_deg());
+        return;
+    }
+    if (arg && !strcmp(arg, "abs")) {
+        if (arm_pos_is_active()) {
+            cli_print("  error: arm position PID active (apos off first)\r\n");
+            return;
+        }
+        encoder_set_absolute();
+        cli_print("  encoder zero mark dropped (raw position)\r\n");
         return;
     }
     static const char *var[] = { "?", "A1", "A2", "?" };
-    cli_printf("  enc=%s (TMAG5273%s)  angle=%.2f deg  turns=%ld  total=%.1f deg\r\n"
-               "  speed=%.1f deg/s  mag=%u  errs=%lu\r\n",
+    float zero = encoder_get_zero_deg();
+    cli_printf("  enc=%s (TMAG5273%s)  angle=%.2f deg  turns=%ld  total=%.2f deg\r\n"
+               "  speed=%.1f deg/s  mag=%u  errs=%lu  zero=%s (raw %.2f deg)\r\n",
                encoder_is_ok() ? "OK" : "FAIL",
                var[encoder_get_variant() & 0x3],
                encoder_get_angle_deg(), (long)encoder_get_turns(),
                encoder_get_total_deg(), encoder_get_speed_dps(),
                (unsigned)encoder_get_magnitude(),
-               (unsigned long)encoder_get_err_count());
+               (unsigned long)encoder_get_err_count(),
+               (zero == 0.0f) ? "absolute" : "set", (double)zero);
 }
 
 static void cmd_apos(const char *arg)
 {
     if (!arg || *arg == '\0') {
-        cli_printf("  arm=%s  target=%.2f deg  pos=%.2f deg  err=%.2f deg  out=%.1f RPM\r\n"
-                   "  gains: kp=%.4f ki=%.4f kd=%.4f  limits=[%.1f, %.1f] tol=%.2f deg\r\n"
+        /* Speeds are motor-shaft RPM; the arm-side equivalent only exists
+         * once the second reduction has been measured into ARM_TOTAL_RATIO. */
+        float out_rpm = arm_pos_get_output_rpm();
+        char eq[40] = "  (arm speed: run arat)";
+        if (ARM_TOTAL_RATIO > 0.0f)
+            snprintf(eq, sizeof eq, "  = %.3f deg/s arm",
+                     (double)ARM_RPM_TO_DPS(out_rpm));
+        cli_printf("  arm=%s  target=%.2f deg  pos=%.2f deg  err=%.2f deg\r\n"
+                   "  out=%.0f RPM%s  cap=%.0f RPM (motor shaft)\r\n"
+                   "  gains: kp=%.1f ki=%.1f kd=%.1f RPM/deg  "
+                   "limits=[%.1f, %.1f] tol=%.2f deg\r\n"
                    "  enc=%s\r\n",
                    arm_pos_status_str(arm_pos_get_status()),
                    arm_pos_get_target_deg(), encoder_get_total_deg(),
-                   arm_pos_get_error_deg(), arm_pos_get_output_rpm(),
+                   arm_pos_get_error_deg(),
+                   (double)out_rpm, eq, (double)arm_pos_get_max_rpm(),
                    arm_pos_get_kp(), arm_pos_get_ki(), arm_pos_get_kd(),
                    (double)ARM_POS_MIN_DEG, (double)ARM_POS_MAX_DEG,
                    (double)ARM_POS_TOL_DEG,
@@ -289,14 +314,77 @@ static void cmd_apos(const char *arg)
         cli_print("  arm position PID off\r\n");
         return;
     }
-    float target = strtof(arg, NULL);
-    if (!arm_pos_set_target_deg(target)) {
+    /* apos <deg> [rpm] — the speed cap is optional, 0/absent = default */
+    char *end;
+    float target = strtof(arg, &end);
+    if (end == arg) {
+        cli_print("  usage: apos <deg> [rpm] | apos off\r\n");
+        return;
+    }
+    float rpm = strtof(end, NULL);
+    if (!arm_pos_set_target(target, rpm)) {
         cli_printf("  error: arm target rejected (%s)\r\n",
                    arm_pos_status_str(arm_pos_get_status()));
         return;
     }
-    cli_printf("  arm target set to %.2f deg  (pos %.2f deg)\r\n",
-               arm_pos_get_target_deg(), encoder_get_total_deg());
+    cli_printf("  arm target set to %.2f deg  (pos %.2f deg)  cap %.0f motor RPM\r\n",
+               arm_pos_get_target_deg(), encoder_get_total_deg(),
+               (double)arm_pos_get_max_rpm());
+}
+
+/* Motor-to-arm reduction measurement. The planetary is 1:ARM_GEARBOX_RATIO
+ * but a second, larger stage follows it and nobody has its ratio, so the only
+ * way to the total is to run the motor at a known speed and see how far the
+ * arm actually travelled. Distance, not encoder_get_speed_dps(), carries the
+ * measurement: at the arm's ~1 deg/s the TMAG's 1/16 deg steps make the speed
+ * estimate far too coarse, while they integrate into a usable angle.
+ *
+ *   arat            mark the start
+ *   spd 3000        ... run at a known speed for a while ...
+ *   arat 3000       close it out with the speed that was running
+ */
+static struct { uint32_t t0_ms; float pos0_deg; bool armed; } s_rat;
+
+static void cmd_arat(const char *arg)
+{
+    if (!encoder_is_ok()) {
+        cli_print("  error: encoder not OK\r\n");
+        return;
+    }
+    if (!arg || *arg == '\0') {
+        s_rat.t0_ms = HAL_GetTick();
+        s_rat.pos0_deg = encoder_get_total_deg();
+        s_rat.armed = true;
+        cli_printf("  marked at %.2f deg — run the motor, then: arat <rpm>\r\n",
+                   (double)s_rat.pos0_deg);
+        return;
+    }
+    float rpm = strtof(arg, NULL);
+    if (rpm <= 0.0f) {
+        cli_print("  usage: arat            (mark)\r\n"
+                  "         arat <rpm>      (close out at that motor speed)\r\n");
+        return;
+    }
+    if (!s_rat.armed) {
+        cli_print("  error: no mark — run bare `arat` first\r\n");
+        return;
+    }
+    float dt = (float)(HAL_GetTick() - s_rat.t0_ms) * 1.0e-3f;
+    float moved = encoder_get_total_deg() - s_rat.pos0_deg;
+    if (fabsf(moved) < 1.0f) {
+        cli_printf("  arm moved only %.2f deg in %.1f s — run longer or faster\r\n",
+                   (double)moved, (double)dt);
+        return;
+    }
+    float motor_deg = rpm * 6.0f * dt;          /* RPM -> deg/s is x6 */
+    float total = motor_deg / fabsf(moved);
+    cli_printf("  %.1f s at %.0f RPM moved the arm %.2f deg (%.4f deg/s)\r\n"
+               "  total reduction 1:%.0f  =>  second stage 1:%.1f after the 1:%.0f\r\n"
+               "  put it in ARM_TOTAL_RATIO (src/common/settings.h)\r\n",
+               (double)dt, (double)rpm, (double)moved, (double)(moved / dt),
+               (double)total, (double)(total / ARM_GEARBOX_RATIO),
+               (double)ARM_GEARBOX_RATIO);
+    s_rat.armed = false;
 }
 
 static void cmd_apk(const char *arg)
@@ -772,6 +860,7 @@ static void cli_exec(char *line)
     else if (!strcmp(cmd, "hall"))                      cmd_hall(arg);
     else if (!strcmp(cmd, "enc"))                       cmd_enc(arg);
     else if (!strcmp(cmd, "apos"))                      cmd_apos(arg);
+    else if (!strcmp(cmd, "arat"))                      cmd_arat(arg);
     else if (!strcmp(cmd, "apk"))                       cmd_apk(arg);
     else if (!strcmp(cmd, "aki"))                       cmd_aki(arg);
     else if (!strcmp(cmd, "akd"))                       cmd_akd(arg);

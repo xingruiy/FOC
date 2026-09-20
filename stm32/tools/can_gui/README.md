@@ -8,13 +8,59 @@ PyQt5 + matplotlib GUI, python-can backend.
 
 | Dir | ID | Payload |
 |-----|-----|---------|
-| PC→MCU | `0x100` | b0 opcode: 0 disable, 1 enable, 2 clear-fault, 3 speed-off, 4 cal, 5 hcal |
+| PC→MCU | `0x100` | b0 opcode: 0 disable, 1 enable, 2 clear-fault, 3 speed-off, 4 cal, 5 hcal, 6 arm-off, 7 enc-zero, 8 enc-absolute |
 | PC→MCU | `0x101` | int16 LE, Iq in **mA** |
 | PC→MCU | `0x102` | int16 LE, speed in **RPM** |
+| PC→MCU | `0x103` | arm target: int32 LE centideg, then int16 LE speed cap in **motor RPM** (0 = firmware default) |
 | MCU→PC | `0x200` | flags, hall\|dir, speed_rpm, iq_ref_mA, iq_mA (100 Hz) |
 | MCU→PC | `0x201` | Ia_mA, Ib_mA, Ic_mA, theta_e_centideg |
 | MCU→PC | `0x202` | cal result (one-shot): type, ok, off_a/b/c |
 | MCU→PC | `0x203` | TMAG5273 encoder: angle_centideg u16, speed_0.1dps i16, turns i16, status (b0 ok, b2:1 variant), magnitude |
+| MCU→PC | `0x204` | arm PID: status u8, bits (b0 active, b1 enc_ok, b2 reached), target 0.1°, pos 0.1°, out **motor RPM** |
+
+Status flags in `0x200` byte 0: b0 enabled, b1 speed-mode, b2 block-mode, b3 fault,
+b4 arm-position mode.
+
+## Target angle mode
+Set an **Angle** and a speed **cap** in the Control tab and press **Go**. The board runs
+an outer PID on the TMAG encoder position whose speed demand is clamped to the cap, and
+releases the drive once it has settled inside `ARM_POS_TOL_DEG` — after which the arm
+free-wheels. The encoder plot overlays the target as a dashed red line.
+
+### Angles are arm degrees, speeds are motor RPM
+The angle is what the encoder reads. The cap is **raw motor shaft RPM**, which is not
+the same currency, and deliberately so: the motor drives a 1:297 planetary and then a
+second, larger stage whose ratio is not in any datasheet here. Until somebody measures
+it there is no honest way to ask for arm °/s, so the cap is given in the one speed the
+firmware actually knows.
+
+As a feel for the scale, 8000 RPM (the default cap, and about all a 24 V bus will give)
+comes out somewhere near 0.5 arm °/s, so a 5° move takes ten-odd seconds.
+
+To measure the total, on the CLI:
+
+```
+enc zero      # start from a known place
+arat          # mark
+spd 3000      # run at a known motor speed...
+              # ...wait until the arm has moved a few degrees
+arat 3000     # close out: prints the total reduction and the second stage
+dis
+```
+
+Put the answer in `ARM_TOTAL_RATIO` (`src/common/settings.h`) and `apos` will print the
+arm-side equivalent of every speed next to the RPM. The PID gains are in motor RPM per
+arm degree, so they do not change when the ratio is filled in — but they were guessed
+against an assumed total, so expect to trim `apk` on the bench.
+
+**Zero the encoder first.** Every position — the target, the travel limit, the plot — is
+measured from the board's zero mark, and the raw TMAG angle at power-on is wherever the
+magnet happens to sit. Press **Zero here** (or `enc zero` on the CLI) at the position you
+want to call 0; without it the arm is almost certainly outside
+`ARM_POS_MIN_DEG..MAX_DEG` already and every target comes back as `limit-error` in the
+arm readout. **Absolute** (`enc abs`) drops the mark again. Neither is accepted while the
+position loop is running — moving the origin under it would step its error by the whole
+offset.
 
 ## Install
 ```bash

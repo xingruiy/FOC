@@ -177,6 +177,8 @@
 #define CAN_OP_CAL_ADC          4U          /* `cal`  ADC offset calibration   */
 #define CAN_OP_HCAL             5U          /* `hcal` Hall angle calibration   */
 #define CAN_OP_ARM_OFF          6U          /* disable TMAG arm position PID   */
+#define CAN_OP_ENC_ZERO         7U          /* `enc zero` call this position 0 */
+#define CAN_OP_ENC_ABS          8U          /* `enc abs`  drop the zero mark   */
 
 /* Telemetry frames (MCU → PC), broadcast every CAN_TLM_PERIOD_MS. */
 #define CAN_ID_STATUS           0x200U      /* flags, hall, speed, iq_ref, iq  */
@@ -231,20 +233,36 @@
 #define CAN_ENC_SPEED_SCALE     10.0f       /* deg/s → 0.1 deg/s (int16)        */
 
 /* ------------------------------------------------------------------ */
-/* TMAG arm position loop — low-rate outer PID in the main loop.       */
-/* Output is motor RPM into the existing speed loop.                   */
+/* TMAG arm position loop — low-rate outer PID in the main loop.        */
+/* Target, position and error are in ARM degrees: what the TMAG reads.  */
+/* The speed cap and the PID output are in raw MOTOR RPM, because the   */
+/* total reduction is not known yet — the motor drives a 1:297          */
+/* planetary and then a second, larger stage of unmeasured ratio. Once  */
+/* `arat` has measured it (see cli.c), set ARM_TOTAL_RATIO and the CLI  */
+/* will report the arm-side equivalent of every speed alongside it.     */
 /* ------------------------------------------------------------------ */
-#define ARM_POS_MIN_DEG         -360.0f     /* absolute encoder total degrees  */
-#define ARM_POS_MAX_DEG          360.0f
-#define ARM_POS_TOL_DEG          1.0f
-#define ARM_POS_MAX_RPM          60.0f
-#define ARM_POS_I_LIMIT_RPM      20.0f
-#define ARM_POS_KP               1.0f       /* RPM per deg                     */
-#define ARM_POS_KI               0.0f       /* RPM per deg*s                   */
-#define ARM_POS_KD               0.02f      /* RPM per deg/s                   */
-#define ARM_POS_DIR_SIGN         1          /* flip if positive error moves away */
-#define ARM_POS_CMD_SCALE        100.0f     /* deg → centideg                  */
-#define ARM_POS_TLM_SCALE        10.0f      /* deg/RPM → 0.1 units             */
+#define ARM_GEARBOX_RATIO      297.0f   /* motor rev per gearbox output rev  */
+#define ARM_TOTAL_RATIO          0.0f   /* motor rev per ARM rev; 0 = unknown */
+#define ARM_RPM_TO_DPS(r)       ((r) * 6.0f / ARM_TOTAL_RATIO)  /* ratio > 0 */
+#define ARM_POS_MIN_DEG        -20.0f   /* arm deg, encoder total from zero  */
+#define ARM_POS_MAX_DEG         20.0f
+#define ARM_POS_DEF_RPM       8000.0f   /* speed cap when none is commanded  */
+#define ARM_POS_MAX_RPM      16000.0f   /* gearbox input limit; the 24 V bus
+                                         * runs out of volts near 8900 RPM   */
+#define ARM_POS_TOL_DEG          0.2f   /* in-position band; the loop latches
+                                         * at the edge of it, so this is the
+                                         * worst-case parking error (the TMAG
+                                         * resolves 1/16 deg)                */
+#define ARM_POS_STOP_DPS         3.0f   /* fly-through gate — see arm_pos.c  */
+#define ARM_POS_SETTLE_MS      300U     /* dwell in-band before latching off */
+#define ARM_POS_KP            8000.0f   /* motor RPM per arm deg             */
+#define ARM_POS_KI               0.0f   /* motor RPM per arm deg*s           */
+#define ARM_POS_KD               0.0f   /* motor RPM per arm deg/s           */
+#define ARM_POS_I_LIMIT_RPM   2000.0f
+#define ARM_POS_DIR_SIGN         -1      /* flip if positive error moves away */
+#define ARM_POS_CMD_SCALE      100.0f   /* deg → centideg (CAN)              */
+#define ARM_POS_TLM_SCALE       10.0f   /* deg → 0.1 deg (CAN telemetry)     */
+#define ARM_POS_RPM_SCALE        1.0f   /* motor RPM, 1 per LSB (int16 CAN)  */
 
 /* ------------------------------------------------------------------ */
 /* External angle encoder — TMAG5273 on I2C1 (PB8=SCL, PB9=SDA, 400k). */

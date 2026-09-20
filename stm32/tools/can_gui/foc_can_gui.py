@@ -29,6 +29,18 @@ YLIM_PAD = 0.12
 YLIM_HYST = 0.25
 YLIM_EASE = 0.20         # per-frame glide toward new limits
 YLIM_EASE_FAST = 0.45    # ... and when the data has already left the view
+# mirror of the arm block in src/common/settings.h
+ARM_MIN_DEG = -20.0
+ARM_MAX_DEG = 20.0
+# speeds are motor-shaft RPM: the arm is behind a 1:297 planetary plus a
+# second stage of unmeasured ratio, so arm deg/s is not commandable yet
+ARM_DEF_RPM = 8000.0
+ARM_MAX_RPM = 16000.0
+# a zero/absolute command steps the reported position; anything smaller than
+# this in one UI tick is real motion, not the step (the arm manages ~1 deg/s
+# under power, but the magnet can be spun by hand a lot faster than that)
+ENC_RESYNC_MIN_DEG = 15.0
+ENC_RESYNC_WINDOW_S = 0.5
 
 
 # --------------------------------------------------------------------------
@@ -84,6 +96,7 @@ class RxThread(QtCore.QThread):
     currents = QtCore.pyqtSignal(dict)
     cal      = QtCore.pyqtSignal(dict)
     encoder  = QtCore.pyqtSignal(dict)
+    arm      = QtCore.pyqtSignal(dict)
 
     def __init__(self, backend, channel, bitrate, reconnect=True):
         super().__init__()
@@ -97,6 +110,7 @@ class RxThread(QtCore.QThread):
             "currents": _TickAverager(("ia_a", "ib_a", "ic_a"), ("theta_deg",)),
             "encoder":  _TickAverager(("speed_dps", "total_deg")),
         }
+        self._arm_latest = None
         self._last_emit = 0.0
 
     def run(self):
@@ -132,6 +146,9 @@ class RxThread(QtCore.QThread):
             self._avg["currents"].add(proto.dec_currents(data))
         elif can_id == proto.ID_CAL_RESULT and len(data) >= 8:
             self.cal.emit(proto.dec_cal_result(data))
+        elif can_id == proto.ID_ARM_STATUS and len(data) >= 8:
+            # a state enum and a setpoint: keep the newest rather than average
+            self._arm_latest = proto.dec_arm_status(data)
         elif can_id == proto.ID_ENCODER and len(data) >= 8:
             d = proto.dec_encoder(data)
             # average turns+angle as one continuous quantity: a circular mean of
@@ -155,6 +172,9 @@ class RxThread(QtCore.QThread):
                 value["angle_deg"] = value["total_deg"] % 360.0
                 value["turns"] = int(math.floor(value["total_deg"] / 360.0))
             signal.emit(value)
+        if self._arm_latest is not None:
+            self.arm.emit(self._arm_latest)
+            self._arm_latest = None
 
     def _run_demo(self):
         self.link.emit(True, "demo (synthetic telemetry)")
@@ -164,7 +184,8 @@ class RxThread(QtCore.QThread):
             spd = 300 * math.sin(t * 0.5)
             iq = 0.3 * math.sin(t * 0.5 + 0.3)
             self.status.emit({"enabled": True, "speed_mode": True, "block_mode": False,
-                              "fault": False, "hall": int(t * 6) % 6 + 1,
+                              "fault": False, "arm_pos": True,
+                              "hall": int(t * 6) % 6 + 1,
                               "dir": 1 if spd >= 0 else -1, "speed_rpm": int(spd),
                               "iq_ref_a": 0.3, "iq_a": iq})
             ph = t * 4.0
@@ -173,6 +194,12 @@ class RxThread(QtCore.QThread):
                                 "ic_a": iq * math.cos(ph + 2.094),
                                 "theta_deg": (math.degrees(ph)) % 360})
             enc_deg = 90.0 * t
+            arm_target = (enc_deg // 90.0) * 90.0 + 45.0
+            self.arm.emit({"status": 1, "status_str": "active", "active": True,
+                           "enc_ok": True, "reached": False,
+                           "target_deg": arm_target, "pos_deg": enc_deg,
+                           "error_deg": arm_target - enc_deg,
+                           "out_rpm": 8000.0})
             self.encoder.emit({"ok": True, "variant": "A1",
                                "total_deg": enc_deg,
                                "angle_deg": enc_deg % 360.0,
@@ -239,7 +266,8 @@ class Plots(FigureCanvasQTAgg):
         self.ax_s, self.ax_i, self.ax_p, self.ax_e = fig.subplots(4, 1, sharex=True)
         self.t0 = time.monotonic()
         self.buf = {k: deque(maxlen=BUF) for k in
-                    ("t", "spd", "spd_set", "iqr", "iq", "ia", "ib", "ic", "ea")}
+                    ("t", "spd", "spd_set", "iqr", "iq", "ia", "ib", "ic",
+                     "ea", "ea_set")}
         self.avg_steps = AVG_STEPS
         self._vis = 0             # first sample inside the visible x window
         self._t = np.empty(0)     # buf["t"] as an array, refreshed each redraw
@@ -253,17 +281,21 @@ class Plots(FigureCanvasQTAgg):
         self.l_ib,   = self.ax_p.plot([], [], "g-", label="Ib", **style)
         self.l_ic,   = self.ax_p.plot([], [], "b-", label="Ic", **style)
         self.l_ea,   = self.ax_e.plot([], [], "g-", label="angle", **style)
+        self.l_eset, = self.ax_e.plot([], [], "r--", label="target", **style)
         self.ax_s.set_ylabel("RPM");  self.ax_i.set_ylabel("Iq (A)")
         self.ax_p.set_ylabel("Iph (A)")
         self.ax_e.set_ylabel("enc pos (deg)"); self.ax_e.set_xlabel("t (s)")
         for a in (self.ax_s, self.ax_i, self.ax_p, self.ax_e):
             a.grid(True, alpha=0.3); a.legend(loc="upper right", fontsize=8)
 
-    def add_status(self, d, spd_set):
+    def add_status(self, d, spd_set, ang_set):
         t = time.monotonic() - self.t0
         self.buf["t"].append(t)
         self.buf["spd"].append(float(d["speed_rpm"]))
         self.buf["spd_set"].append(spd_set)
+        # NaN where no target is commanded, so the line breaks instead of
+        # diving to zero
+        self.buf["ea_set"].append(ang_set)
         self.buf["iqr"].append(d["iq_ref_a"])
         self.buf["iq"].append(d["iq_a"])
         # keep the other frames' buffers time-aligned even if they lag a tick
@@ -284,8 +316,10 @@ class Plots(FigureCanvasQTAgg):
 
     def shift_encoder(self, delta):
         # a new zero mark moves the whole trace, so the history stays continuous
-        for i, v in enumerate(self.buf["ea"]):
-            self.buf["ea"][i] = v - delta
+        # — the target line is stored relative too and has to move with it
+        for k in ("ea", "ea_set"):
+            for i, v in enumerate(self.buf[k]):
+                self.buf[k][i] = v - delta
 
     def set_avg_steps(self, steps):
         self.avg_steps = max(1, int(steps))
@@ -312,7 +346,8 @@ class Plots(FigureCanvasQTAgg):
     def _set_stable_ylim(self, ax, *series):
         # only what is on screen: the encoder angle is unbounded, so off-screen
         # history would otherwise squash the visible part of the trace
-        vals = [v for s in series for v in s[self._vis:]]
+        # v == v drops the NaN gaps in the target trace
+        vals = [v for s in series for v in s[self._vis:] if v == v]
         if not vals:
             return
         lo = min(vals); hi = max(vals)
@@ -335,7 +370,14 @@ class Plots(FigureCanvasQTAgg):
             return
         self._t = np.fromiter(t, dtype=float, count=len(t))
         self._vis = int(np.searchsorted(self._t, self._t[-1] - WINDOW_S, side="left"))
-        # measured traces get the step average; the ref/setpoint steps stay square
+        # measured traces get the step average; the ref/setpoint steps stay square.
+        # every series is snapshotted to an array here: set_data keeps whatever
+        # object it is given and only converts it when the deferred draw runs,
+        # by which point a live deque has grown past len(self._t)
+        snap = lambda k: np.fromiter(self.buf[k], float, len(self.buf[k]))
+        sset = snap("spd_set")
+        iqr = snap("iqr")
+        eset = snap("ea_set")
         spd = self._step_avg(self.buf["spd"])
         iq = self._step_avg(self.buf["iq"])
         ia = self._step_avg(self.buf["ia"])
@@ -343,22 +385,21 @@ class Plots(FigureCanvasQTAgg):
         ic = self._step_avg(self.buf["ic"])
         ea = self._step_avg(self.buf["ea"])
         self.l_spd.set_data(self._t, spd)
-        self.l_sset.set_data(self._t, self.buf["spd_set"])
-        self.l_iqr.set_data(self._t, self.buf["iqr"])
+        self.l_sset.set_data(self._t, sset)
+        self.l_iqr.set_data(self._t, iqr)
         self.l_iq.set_data(self._t, iq)
         self.l_ia.set_data(self._t, ia)
         self.l_ib.set_data(self._t, ib)
         self.l_ic.set_data(self._t, ic)
         self.l_ea.set_data(self._t, ea)
+        self.l_eset.set_data(self._t, eset)
         now = t[-1]
         for a in (self.ax_s, self.ax_i, self.ax_p, self.ax_e):
             a.set_xlim(max(0, now - WINDOW_S), max(WINDOW_S, now))
-        self._set_stable_ylim(self.ax_s, spd, np.fromiter(self.buf["spd_set"], float,
-                                                          len(self.buf["spd_set"])))
-        self._set_stable_ylim(self.ax_i, np.fromiter(self.buf["iqr"], float,
-                                                     len(self.buf["iqr"])), iq)
+        self._set_stable_ylim(self.ax_s, spd, sset)
+        self._set_stable_ylim(self.ax_i, iqr, iq)
         self._set_stable_ylim(self.ax_p, ia, ib, ic)
-        self._set_stable_ylim(self.ax_e, ea)
+        self._set_stable_ylim(self.ax_e, ea, eset)
         self.draw_idle()
 
 
@@ -371,8 +412,9 @@ class MainWindow(QtWidgets.QWidget):
         self.setWindowTitle("FOC CAN Console")
         self.rx = None
         self.spd_set = 0.0
-        self.enc_zero = 0.0       # encoder mark, in continuous degrees
+        self.ang_set = None       # live arm target, deg from the board's zero
         self._enc_total = None    # last continuous encoder position seen
+        self._enc_resync = 0.0    # deadline for absorbing a zero/abs step
         root = QtWidgets.QHBoxLayout(self)
         self.plots = Plots()
         left = QtWidgets.QVBoxLayout()
@@ -429,6 +471,27 @@ class MainWindow(QtWidgets.QWidget):
         b_off = QtWidgets.QPushButton("Spd off"); b_off.clicked.connect(self._spd_off)
         r2 = QtWidgets.QHBoxLayout(); r2.addWidget(QtWidgets.QLabel("Spd")); r2.addWidget(self.sp_spd)
         r2.addWidget(b_spd); r2.addWidget(b_off); v.addLayout(r2)
+
+        # Target angle: the arm position PID drives to an encoder angle
+        # measured from the board's zero mark, with its speed demand capped
+        # at the motor RPM next to it.
+        self.sp_ang = QtWidgets.QDoubleSpinBox()
+        self.sp_ang.setRange(ARM_MIN_DEG, ARM_MAX_DEG)
+        self.sp_ang.setSingleStep(1.0); self.sp_ang.setDecimals(2)
+        self.sp_ang.setSuffix(" \u00b0")
+        self.sp_ang.setToolTip("Arm angle target, relative to the encoder zero mark")
+        self.sp_arpm = QtWidgets.QDoubleSpinBox()
+        self.sp_arpm.setRange(0.0, ARM_MAX_RPM)
+        self.sp_arpm.setSingleStep(500.0); self.sp_arpm.setDecimals(0)
+        self.sp_arpm.setSuffix(" rpm"); self.sp_arpm.setValue(ARM_DEF_RPM)
+        self.sp_arpm.setToolTip("Speed cap for the move, raw motor shaft RPM "
+                                "(0 = firmware default)")
+        b_go = QtWidgets.QPushButton("Go"); b_go.clicked.connect(self._set_arm)
+        b_aoff = QtWidgets.QPushButton("Arm off"); b_aoff.clicked.connect(self._arm_off)
+        r3 = QtWidgets.QHBoxLayout(); r3.addWidget(QtWidgets.QLabel("Angle"))
+        r3.addWidget(self.sp_ang); r3.addWidget(QtWidgets.QLabel("cap"))
+        r3.addWidget(self.sp_arpm)
+        r3.addWidget(b_go); r3.addWidget(b_aoff); v.addLayout(r3)
         return g
 
     def _calibration_group(self):
@@ -451,29 +514,32 @@ class MainWindow(QtWidgets.QWidget):
 
     def _encoder_group(self):
         g = QtWidgets.QGroupBox("Encoder"); v = QtWidgets.QVBoxLayout(g)
-        b_zero = QtWidgets.QPushButton("Zero here")
-        b_zero.setToolTip("Take the current encoder position as 0 deg")
-        b_zero.clicked.connect(self._zero_encoder)
-        b_abs = QtWidgets.QPushButton("Absolute")
-        b_abs.setToolTip("Drop the mark and show the raw encoder position")
-        b_abs.clicked.connect(self._abs_encoder)
-        row = QtWidgets.QHBoxLayout(); row.addWidget(b_zero); row.addWidget(b_abs)
+        self.btn_zero = QtWidgets.QPushButton("Zero here")
+        self.btn_zero.setToolTip("Tell the board to call this position 0 deg")
+        self.btn_zero.clicked.connect(self._zero_encoder)
+        self.btn_abs = QtWidgets.QPushButton("Absolute")
+        self.btn_abs.setToolTip("Drop the mark and read the raw encoder position")
+        self.btn_abs.clicked.connect(self._abs_encoder)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.btn_zero); row.addWidget(self.btn_abs)
         self.lbl_enc_zero = QtWidgets.QLabel("absolute")
+        self.lbl_enc_zero.setWordWrap(True)
         v.addLayout(row); v.addWidget(self.lbl_enc_zero)
         return g
 
     def _zero_encoder(self):
-        """Mark the current position as 0 deg (display only; the board is untouched)."""
+        """Ask the board to call this position 0 — arm targets are relative to it."""
         if self._enc_total is None:
             self.lbl_enc_zero.setText("no encoder frame yet")
             return
-        self.plots.shift_encoder(self._enc_total - self.enc_zero)
-        self.enc_zero = self._enc_total
-        self.lbl_enc_zero.setText(f"zeroed at {self.enc_zero:+.2f}°")
+        self._enc_resync = time.monotonic() + ENC_RESYNC_WINDOW_S
+        self._send(proto.enc_cmd(proto.OP_ENC_ZERO))
+        self.lbl_enc_zero.setText(f"zeroed at {self._enc_total:+.2f}° "
+                                  f"(board-side)")
 
     def _abs_encoder(self):
-        self.plots.shift_encoder(-self.enc_zero)
-        self.enc_zero = 0.0
+        self._enc_resync = time.monotonic() + ENC_RESYNC_WINDOW_S
+        self._send(proto.enc_cmd(proto.OP_ENC_ABS))
         self.lbl_enc_zero.setText("absolute")
 
     def _plot_group(self):
@@ -493,10 +559,12 @@ class MainWindow(QtWidgets.QWidget):
         self.t_iq = QtWidgets.QLabel("-"); self.t_hall = QtWidgets.QLabel("-")
         self.t_iph = QtWidgets.QLabel("-"); self.t_th = QtWidgets.QLabel("-")
         self.t_enc = QtWidgets.QLabel("-"); self.t_enc_pos = QtWidgets.QLabel("-")
+        self.t_arm = QtWidgets.QLabel("-"); self.t_arm_pos = QtWidgets.QLabel("-")
         self.tel.addRow("flags", self.t_flags); self.tel.addRow("speed", self.t_spd)
         self.tel.addRow("Iq ref/meas", self.t_iq); self.tel.addRow("hall/dir", self.t_hall)
         self.tel.addRow("Ia/Ib/Ic", self.t_iph); self.tel.addRow("theta", self.t_th)
         self.tel.addRow("encoder", self.t_enc); self.tel.addRow("enc pos", self.t_enc_pos)
+        self.tel.addRow("arm", self.t_arm); self.tel.addRow("arm target", self.t_arm_pos)
         return g
 
     # ---- connection ------------------------------------------------------
@@ -510,6 +578,7 @@ class MainWindow(QtWidgets.QWidget):
         self.rx.currents.connect(self._on_currents)
         self.rx.cal.connect(self._on_cal)
         self.rx.encoder.connect(self._on_encoder)
+        self.rx.arm.connect(self._on_arm)
         self.rx.start(); self.btn_conn.setText("Disconnect")
 
     def _on_link(self, up, msg):
@@ -519,19 +588,22 @@ class MainWindow(QtWidgets.QWidget):
 
     def _set_controls_enabled(self, on):
         for w in (self.btn_dis, self.btn_en, self.btn_clr, self.sp_iq, self.sp_spd,
+                  self.sp_ang, self.sp_arpm, self.btn_zero, self.btn_abs,
                   self.btn_cal, self.btn_hcal):
             w.setEnabled(on)
 
     # ---- telemetry sinks -------------------------------------------------
     def _on_status(self, d):
         fl = [n for n, b in (("EN", d["enabled"]), ("SPD", d["speed_mode"]),
-                             ("BLK", d["block_mode"]), ("FAULT", d["fault"])) if b]
+                             ("BLK", d["block_mode"]), ("ARM", d["arm_pos"]),
+                             ("FAULT", d["fault"])) if b]
         self.t_flags.setText(" ".join(fl) or "—")
         self.t_flags.setStyleSheet("color:#c00;font-weight:bold;" if d["fault"] else "")
         self.t_spd.setText(f"{d['speed_rpm']:.0f} RPM")
         self.t_iq.setText(f"{d['iq_ref_a']:+.3f} / {d['iq_a']:+.3f} A")
         self.t_hall.setText(f"{d['hall']} / {d['dir']:+d}")
-        self.plots.add_status(d, self.spd_set)
+        ang = float("nan") if self.ang_set is None else self.ang_set
+        self.plots.add_status(d, self.spd_set, ang)
 
     def _on_currents(self, d):
         self.t_iph.setText(f"{d['ia_a']:+.3f} {d['ib_a']:+.3f} {d['ic_a']:+.3f} A")
@@ -542,13 +614,35 @@ class MainWindow(QtWidgets.QWidget):
         ok = d["ok"]
         self.t_enc.setText(f"{'OK' if ok else 'FAIL'} ({d['variant']})  mag {d['magnitude']}")
         self.t_enc.setStyleSheet("" if ok else "color:#c00;font-weight:bold;")
-        # continuous position relative to the zero mark: never wrapped, goes
-        # negative below the mark
-        self._enc_total = d["total_deg"]
-        rel = self._enc_total - self.enc_zero
-        self.t_enc_pos.setText(f"{rel:+.2f}°  ({rel / 360.0:+.2f} turns)  "
+        # continuous position, already relative to the board's zero mark:
+        # never wrapped, goes negative below the mark
+        total = d["total_deg"]
+        if self._enc_resync and self._enc_total is not None:
+            # a zero/abs command redefines the origin: slide the history by the
+            # same step so the trace stays continuous across it
+            jump = total - self._enc_total
+            if abs(jump) >= ENC_RESYNC_MIN_DEG:
+                self.plots.shift_encoder(-jump)
+                self._enc_resync = 0.0
+            elif time.monotonic() > self._enc_resync:
+                self._enc_resync = 0.0   # step too small to tell from motion
+        self._enc_total = total
+        self.t_enc_pos.setText(f"{total:+.2f}°  ({total / 360.0:+.2f} turns)  "
                                f"{d['speed_dps']:+.1f}°/s")
-        self.plots.add_encoder({**d, "angle_deg": rel})
+        self.plots.add_encoder({**d, "angle_deg": total})
+
+    def _on_arm(self, d):
+        st = d["status_str"]
+        self.t_arm.setText(f"{st}  out {d['out_rpm']:+.0f} rpm"
+                           f"{'' if d['enc_ok'] else '  ENC FAIL'}")
+        bad = not d["enc_ok"] or st.endswith("error") or st == "fault"
+        self.t_arm.setStyleSheet("color:#c00;font-weight:bold;" if bad else
+                                 "color:#080;" if st == "reached" else "")
+        self.t_arm_pos.setText(f"{d['target_deg']:+.2f}\u00b0  "
+                               f"err {d['error_deg']:+.2f}\u00b0")
+        # show the target line while the move is live and after it lands,
+        # but not once the loop has gone idle or rejected the command
+        self.ang_set = d["target_deg"] if (d["active"] or d["reached"]) else None
 
     def _on_cal(self, d):
         name = "ADC" if d["type"] == proto.CAL_TYPE_ADC else "Hall"
@@ -573,6 +667,15 @@ class MainWindow(QtWidgets.QWidget):
     def _spd_off(self):
         self.spd_set = 0.0
         self._send(proto.enc_cmd(proto.OP_SPEED_OFF))
+
+    def _set_arm(self):
+        # both sides now measure from the board's zero mark, so the spin box
+        # value goes out as-is — and the travel limit means the same thing here
+        self._send(proto.enc_arm_pos(self.sp_ang.value(), self.sp_arpm.value()))
+
+    def _arm_off(self):
+        self.ang_set = None
+        self._send(proto.enc_cmd(proto.OP_ARM_OFF))
 
     def closeEvent(self, ev):
         if self.rx is not None:
