@@ -35,6 +35,10 @@ typedef struct {
     volatile float force_theta;   /* commanded electrical angle (rad)         */
     volatile float force_vd;      /* forced d-axis voltage (V)                */
     volatile float force_vq;      /* forced q-axis voltage (V)                */
+    volatile bool  open_loop_mode;/* force_theta advances without Hall input  */
+    volatile float open_loop_omega; /* active electrical rad/s                 */
+    volatile float open_loop_target;/* requested electrical rad/s              */
+    volatile uint32_t open_loop_align_ticks;
 #if FOC_DEBUG_ENABLE
     volatile bool  rotor_v_mode;  /* fixed vd/vq in live Hall θe frame        */
     volatile float rotor_vd;      /* rotor-frame d-axis voltage (V)           */
@@ -164,6 +168,10 @@ void foc_init(void)
     s.omega_target = 0.0f;
     s.speed_div  = 0;
     s.force_mode = false;
+    s.open_loop_mode = false;
+    s.open_loop_omega = 0.0f;
+    s.open_loop_target = 0.0f;
+    s.open_loop_align_ticks = 0u;
 #if FOC_DEBUG_ENABLE
     s.rotor_v_mode = false;
     s.vd_cmd = 0.0f;
@@ -211,6 +219,10 @@ void foc_disable(void)
 #endif
     s.block_mode = false;
     s.force_mode = false;
+    s.open_loop_mode = false;
+    s.open_loop_omega = 0.0f;
+    s.open_loop_target = 0.0f;
+    s.open_loop_align_ticks = 0u;
 #if FOC_DEBUG_ENABLE
     s.rotor_v_mode = false;
 #endif
@@ -236,6 +248,10 @@ void foc_emergency_stop(void)
     s.relay_mode = false;
 #endif
     s.force_mode = false;
+    s.open_loop_mode = false;
+    s.open_loop_omega = 0.0f;
+    s.open_loop_target = 0.0f;
+    s.open_loop_align_ticks = 0u;
 #if FOC_DEBUG_ENABLE
     s.rotor_v_mode = false;
 #endif
@@ -321,6 +337,10 @@ bool foc_force_begin(float vmag)
     s.force_vd    = clamp_voltage(vmag);
     s.force_vq    = 0.0f;
     s.force_theta = 0.0f;
+    s.open_loop_mode = false;
+    s.open_loop_omega = 0.0f;
+    s.open_loop_target = 0.0f;
+    s.open_loop_align_ticks = 0u;
     s.force_mode  = true;
     TIM1->BDTR |= TIM_BDTR_MOE;
     return true;
@@ -332,9 +352,36 @@ void foc_force_set_vq(float vq)       { s.force_vq = clamp_voltage(vq); }
 void foc_force_end(void)
 {
     s.force_mode = false;
+    s.open_loop_mode = false;
+    s.open_loop_omega = 0.0f;
+    s.open_loop_target = 0.0f;
+    s.open_loop_align_ticks = 0u;
     set_neutral_duty();
     TIM1->BDTR &= ~TIM_BDTR_MOE;
 }
+
+bool foc_open_loop_begin(float rpm, float voltage)
+{
+    if (!isfinite(rpm) || !isfinite(voltage)) return false;
+    if (!foc_force_begin(voltage)) return false;
+    s.open_loop_omega = 0.0f;
+    s.open_loop_target = RPM_TO_OMEGA_E(rpm);
+    s.open_loop_align_ticks = (uint32_t)((OPEN_LOOP_ALIGN_MS * 0.001f) / PWM_DT_S);
+    s.open_loop_mode = true;
+    return true;
+}
+
+void foc_open_loop_set(float rpm, float voltage)
+{
+    if (!s.open_loop_mode || !isfinite(rpm) || !isfinite(voltage)) return;
+    s.force_vd = clamp_voltage(voltage);
+    s.open_loop_target = RPM_TO_OMEGA_E(rpm);
+}
+
+void foc_open_loop_end(void) { foc_force_end(); }
+bool foc_is_open_loop_mode(void) { return s.open_loop_mode; }
+float foc_get_open_loop_rpm(void) { return OMEGA_E_TO_RPM(s.open_loop_target); }
+float foc_get_open_loop_voltage(void) { return s.force_vd; }
 
 #if FOC_DEBUG_ENABLE
 bool foc_rotor_voltage_begin(float vd, float vq)
@@ -686,12 +733,14 @@ static void foc_current_loop(void)
      * driver. Runs before the force/enabled branches, so it also guards the
      * open-loop hcal/ctune drive. foc_emergency_stop() cuts MOE in one register
      * write; fault_poll() surfaces the latch and full-disables in thread ctx. */
+#if MOTOR_SW_OCP_ENABLE
     if (fabsf(ia) > MOTOR_OC_TRIP_A || fabsf(ib) > MOTOR_OC_TRIP_A ||
         fabsf(ic) > MOTOR_OC_TRIP_A) {
         foc_emergency_stop();
         s.oc_trip = true;
         return;
     }
+#endif
 
     /* 6-step block commutation with soft ramp */
     if (s.block_mode) {
@@ -731,6 +780,19 @@ static void foc_current_loop(void)
     /* Open-loop forced-angle drive (Hall calibration / Rs-Ls autotune): apply a
      * stationary voltage vector at the commanded angle, bypassing the PI loop. */
     if (s.force_mode) {
+        if (s.open_loop_mode) {
+            if (s.open_loop_align_ticks > 0u) {
+                s.open_loop_align_ticks--;
+            } else {
+                const float omega_step = RPM_TO_OMEGA_E(OPEN_LOOP_ACCEL_RPM_S) * PWM_DT_S;
+                s.open_loop_omega = slew_toward(s.open_loop_omega,
+                                                s.open_loop_target, omega_step);
+            }
+            float theta = s.force_theta + s.open_loop_omega * PWM_DT_S;
+            if (theta >= M_TWOPI_F) theta -= M_TWOPI_F;
+            else if (theta < 0.0f) theta += M_TWOPI_F;
+            s.force_theta = theta;
+        }
         /* Compute id/iq so CLI diagnostics (idq/status) read live values */
         {
             float al, be;

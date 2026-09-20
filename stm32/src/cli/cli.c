@@ -75,6 +75,7 @@ static void cmd_help(void)
         "  hall        Hall state, theta_e, speed\r\n"
 #endif
         "  enc         TMAG5273 external angle encoder status\r\n"
+        "  enc diag    probe TMAG address, IDs, I2C errors, and bus levels\r\n"
         "  enc rst     zero the encoder turn counter\r\n"
         "  apos <deg>  TMAG arm position PID target (absolute total degrees)\r\n"
         "  apos off    disable arm position PID\r\n"
@@ -110,6 +111,8 @@ static void cmd_help(void)
 #endif
         "  blk <d>     enable 6-step block commutation (duty 0..1, neg=rev)\r\n"
         "  blk off     disable 6-step\r\n"
+        "  ol <rpm> <V> open-loop spin without Hall feedback (negative rpm=reverse)\r\n"
+        "  ol off      stop open-loop drive\r\n"
     );
 }
 
@@ -131,6 +134,7 @@ static void cmd_status(void)
 #if FOC_DEBUG_ENABLE
         foc_is_rotor_voltage_mode() ? "rotor-v" :
 #endif
+        foc_is_open_loop_mode() ? "open-loop" :
         (foc_is_speed_mode() ? "speed" : "manual"),
         OMEGA_E_TO_RPM(foc_get_speed_ref()),
         foc_get_iq_ref(),
@@ -219,6 +223,32 @@ static void cmd_hall(const char *arg)
 
 static void cmd_enc(const char *arg)
 {
+    if (arg && !strcmp(arg, "diag")) {
+        encoder_diag_t d;
+        encoder_diagnose(&d);
+        cli_printf("  TMAG probe: SCL=%u SDA=%u  addr 0x%02X=%s"
+                   " (status=%u err=0x%08lX)\r\n",
+                   (unsigned)d.scl_high, (unsigned)d.sda_high,
+                   (unsigned)ENC_I2C_ADDR,
+                   d.ready_status == HAL_OK ? "ACK" : "FAIL",
+                   (unsigned)d.ready_status, (unsigned long)d.ready_error);
+        cli_printf("  manufacturer: status=%u err=0x%08lX data=%02X %02X"
+                   "  expected=49 54\r\n",
+                   (unsigned)d.id_status, (unsigned long)d.id_error,
+                   (unsigned)d.manufacturer[0], (unsigned)d.manufacturer[1]);
+        cli_printf("  device ID:    status=%u err=0x%08lX data=%02X"
+                   "  variant=%u\r\n",
+                   (unsigned)d.device_status, (unsigned long)d.device_error,
+                   (unsigned)d.device_id, (unsigned)(d.device_id & 0x3u));
+        if (d.ready_error & HAL_I2C_ERROR_AF)
+            cli_print("  diagnosis: address NACK (check assembly/orientation/wiring)\r\n");
+        else if (d.ready_error & HAL_I2C_ERROR_TIMEOUT)
+            cli_print("  diagnosis: I2C timeout (check for a stuck bus)\r\n");
+        else if (d.ready_status == HAL_OK &&
+                 d.manufacturer[0] == 0x49 && d.manufacturer[1] == 0x54)
+            cli_print("  diagnosis: address and manufacturer ID are good\r\n");
+        return;
+    }
     if (arg && !strcmp(arg, "rst")) {
         if (arm_pos_is_active()) {
             cli_print("  error: arm position PID active (apos off first)\r\n");
@@ -568,6 +598,59 @@ static void cmd_blk(const char *arg)
     }
 }
 
+/* ol <rpm> <volts> — continuously rotate a forced voltage vector. */
+static void cmd_ol(const char *arg)
+{
+    if (arg && !strcmp(arg, "off")) {
+        if (foc_is_open_loop_mode()) {
+            foc_open_loop_end();
+            cli_print("  open-loop mode off\r\n");
+        } else {
+            cli_print("  open-loop mode already off\r\n");
+        }
+        return;
+    }
+
+    if (!arg || !*arg) {
+        if (foc_is_open_loop_mode()) {
+            cli_printf("  open-loop: %.1f RPM  %.3f V\r\n",
+                       (double)foc_get_open_loop_rpm(),
+                       (double)foc_get_open_loop_voltage());
+        } else {
+            cli_print("  usage: ol <rpm> <volts> | ol off\r\n");
+        }
+        return;
+    }
+    if (fault_is_active()) {
+        cli_print("  error: fault latched (clrf first)\r\n");
+        return;
+    }
+
+    char *end_rpm;
+    float rpm = strtof(arg, &end_rpm);
+    while (*end_rpm == ' ' || *end_rpm == '\t') end_rpm++;
+    if (end_rpm == arg || !*end_rpm) {
+        cli_print("  usage: ol <rpm> <volts> | ol off\r\n");
+        return;
+    }
+    char *end_v;
+    float voltage = strtof(end_rpm, &end_v);
+    while (*end_v == ' ' || *end_v == '\t') end_v++;
+    if (end_v == end_rpm || *end_v || !isfinite(rpm) || !isfinite(voltage)) {
+        cli_print("  usage: ol <rpm> <volts> | ol off\r\n");
+        return;
+    }
+    if (foc_is_open_loop_mode()) {
+        foc_open_loop_set(rpm, voltage);
+    } else if (!foc_open_loop_begin(rpm, voltage)) {
+        cli_print("  error: disable FOC/direct drive first (dis)\r\n");
+        return;
+    }
+    cli_printf("  open-loop on: %.1f RPM  %.3f V%s\r\n",
+               (double)rpm, (double)foc_get_open_loop_voltage(),
+               (rpm < 0.0f) ? " reverse" : " forward");
+}
+
 #if FOC_DEBUG_ENABLE
 static void cmd_hoff(const char *arg)
 {
@@ -721,6 +804,7 @@ static void cli_exec(char *line)
     else if (!strcmp(cmd, "bb"))                        cmd_bb(arg);
 #endif
     else if (!strcmp(cmd, "blk"))                       cmd_blk(arg);
+    else if (!strcmp(cmd, "ol"))                        cmd_ol(arg);
 #if FOC_DEBUG_ENABLE
     else if (!strcmp(cmd, "hoff"))                      cmd_hoff(arg);
     else if (!strcmp(cmd, "hpll"))                      cmd_hpll(arg);

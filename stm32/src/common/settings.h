@@ -6,17 +6,21 @@
  * the datasheet/cold value is 1.58 Ω. This is the value the firmware drives
  * with — it sizes the hcal open-loop voltage and matches the baked PI gains —
  * so it must track reality, not the datasheet. */
-#define MOTOR_RS_OHM            2.923f      /* measured per phase */
+#define MOTOR_RS_OHM            5.089f      /* measured per phase */
 #define MOTOR_RS_DATASHEET_OHM  1.58f       /* cold datasheet ref, for ctune report */
-#define MOTOR_LS_H              3.07e-4f    /* per phase, phase-to-phase / 2 */
+#define MOTOR_LS_H              3.539e-4f   /* per phase, phase-to-phase / 2 */
 #define MOTOR_KE_V_S_RAD        0.01485f    /* Ke = Kt = 14.85 mNm/A */
 #define MOTOR_RATED_A           0.22f
 #define MOTOR_CURRENT_LIMIT_A   0.3f        /* hard clamp in foc_set_iq_ref() */
+#define OPEN_LOOP_ACCEL_RPM_S   1000.0f     /* rotating-field speed ramp       */
+#define OPEN_LOOP_ALIGN_MS      300U        /* hold theta=0 before first ramp   */
 /* Software overcurrent backstop checked every 40 kHz current-loop tick. Trips
  * (cuts MOE, latches a fault) before the DRV8316 hardware OCP so a bad angle or
  * runaway fails soft in firmware. Set above ctune's Ls-step transient (~1.1 A)
- * and the 1.0 A command clamp, below the ±2.75 A CSA full-scale. */
+ * and the 1.0 A command clamp, below the ±2.75 A CSA full-scale.
+ * Set MOTOR_SW_OCP_ENABLE to 0 to bypass the firmware trip (hardware OCP only). */
 #define MOTOR_OC_TRIP_A         2.0f
+#define MOTOR_SW_OCP_ENABLE     0
 
 /* DRV8316 gate drive (values from drv8316.h). Fastest slew rate minimises the
  * driver's internal dead time (0.5–0.75 µs vs 1.8–3.4 µs at 25 V/µs) — each µs
@@ -48,12 +52,12 @@
  * Values below: measured centres on this unit (hcal fwd+rev). */
 #define HALL_SECTOR_ANGLE_INIT { \
     0.0f,       /* 0b000 invalid                */ \
-    5.26566f,   /* 0b001 state 1 = 301.7 deg    */ \
-    0.98611f,   /* 0b010 state 2 =  56.5 deg    */ \
-    6.27795f,   /* 0b011 state 3 = 359.7 deg    */ \
-    3.16428f,   /* 0b100 state 4 = 181.3 deg    */ \
-    4.22893f,   /* 0b101 state 5 = 242.3 deg    */ \
-    2.06647f,   /* 0b110 state 6 = 118.4 deg    */ \
+    5.20108f,   /* 0b001 state 1 = 298.0 deg    */ \
+    1.01927f,   /* 0b010 state 2 =  58.4 deg    */ \
+    0.00000f,   /* 0b011 state 3 =   0.0 deg    */ \
+    3.18693f,   /* 0b100 state 4 = 182.6 deg    */ \
+    4.18879f,   /* 0b101 state 5 = 240.0 deg    */ \
+    2.07694f,   /* 0b110 state 6 = 119.0 deg    */ \
     0.0f,       /* 0b111 invalid                */ \
 }
 
@@ -75,10 +79,10 @@
 #define HALL_PHYS_DIR_SIGN      (-1)
 
 /* Current PI — ωc = 2π*1000 rad/s bandwidth, Kp = Ls*ωc, Ki = Rs*ωc. */
-#define PID_D_KP                0.798f
-#define PID_D_KI                18200.6f
-#define PID_Q_KP                0.798f
-#define PID_Q_KI                18200.6f
+#define PID_D_KP                2.2238f
+#define PID_D_KI                31973.1f
+#define PID_Q_KP                2.2238f
+#define PID_Q_KI                31973.1f
 #define PID_VOUT_MAX_V          12.0f       /* Vbus/2, conservative */
 
 /* TIM1 parameters — must match CubeMX configuration.
@@ -92,8 +96,8 @@
  * Output is an Iq current command (A), clamped to ±MOTOR_CURRENT_LIMIT_A so the
  * pid_update() integral clamp also bounds the commanded current.
  * Tyreus–Luyben tuning rule. Re-run `stune` if load/inertia changes. */
-#define SPEED_KP                0.00054f     /* A per (elec rad/s)        */
-#define SPEED_KI                0.00151f     /* A per (elec rad/s) per s  */
+#define SPEED_KP                0.00038f     /* A per (elec rad/s)        */
+#define SPEED_KI                0.00115f     /* A per (elec rad/s) per s  */
 #define SPEED_LOOP_DIV          40U         /* 40 kHz / 40 = 1 kHz loop  */
 #define SPEED_DT_S              (PWM_DT_S * (float)SPEED_LOOP_DIV)   /* 1 ms */
 
@@ -191,7 +195,7 @@
 /* Production builds leave test drives, tuning routines, register dumps, live
  * Hall PLL/offset tuning, Hall check, and black-box capture compiled out. */
 #ifndef FOC_DEBUG_ENABLE
-#define FOC_DEBUG_ENABLE        0
+#define FOC_DEBUG_ENABLE        1
 #endif
 
 /* hchk pass limit: per-state |circular mean| of θ̂ − θ_forced (degrees). */

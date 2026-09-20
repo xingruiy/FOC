@@ -115,3 +115,28 @@ uint8_t  encoder_get_magnitude(void) { return s_magnitude; }
 uint8_t  encoder_get_variant(void)   { return s_variant; }
 uint32_t encoder_get_err_count(void) { return s_err_count; }
 void     encoder_reset_turns(void)   { s_turns = 0; }
+
+void encoder_diagnose(encoder_diag_t *diag)
+{
+    if (!diag) return;
+
+    diag->scl_high = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8) == GPIO_PIN_SET;
+    diag->sda_high = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_SET;
+    diag->manufacturer[0] = 0;
+    diag->manufacturer[1] = 0;
+    diag->device_id = 0;
+
+    diag->ready_status = (uint8_t)HAL_I2C_IsDeviceReady(
+        &hi2c1, ENC_I2C_ADDR << 1, 3, 20);
+    diag->ready_error = HAL_I2C_GetError(&hi2c1);
+
+    diag->id_status = (uint8_t)HAL_I2C_Mem_Read(
+        &hi2c1, ENC_I2C_ADDR << 1, TMAG_MANUFACTURER_LSB,
+        I2C_MEMADD_SIZE_8BIT, diag->manufacturer, 2, 20);
+    diag->id_error = HAL_I2C_GetError(&hi2c1);
+
+    diag->device_status = (uint8_t)HAL_I2C_Mem_Read(
+        &hi2c1, ENC_I2C_ADDR << 1, TMAG_DEVICE_ID,
+        I2C_MEMADD_SIZE_8BIT, &diag->device_id, 1, 20);
+    diag->device_error = HAL_I2C_GetError(&hi2c1);
+}

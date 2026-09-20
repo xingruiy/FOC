@@ -48,6 +48,17 @@ void  foc_force_set_angle(float theta);
 void  foc_force_set_vq(float vq);
 void  foc_force_end(void);
 
+/* Continuous open-loop voltage drive. The electrical angle is advanced at
+ * the requested mechanical RPM without consulting the Hall sensors. Negative
+ * RPM reverses direction. This shares (and is mutually exclusive with) the
+ * forced-angle mode above; stopping it leaves the bridge disabled. */
+bool  foc_open_loop_begin(float rpm, float voltage);
+void  foc_open_loop_set(float rpm, float voltage);
+void  foc_open_loop_end(void);
+bool  foc_is_open_loop_mode(void);
+float foc_get_open_loop_rpm(void);
+float foc_get_open_loop_voltage(void);
+
 /* Rotor-frame fixed-voltage drive. Applies fixed vd/vq voltages in the live
  * Hall θe frame, bypassing current PI regulation. Mutually exclusive with FOC,
  * forced-angle drive, and 6-step block mode. */
