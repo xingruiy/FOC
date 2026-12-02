@@ -31,8 +31,14 @@ PlotJuggler if preferred.
 | theta_deg | Hall observer θ̂ | u16 = rad·65536/2π |
 | omega_rad_s | ω̂ (θe-frame, raw) | int16 rad/s |
 | innov_deg | per-edge innovation | int16 centideg |
-| iq_A / id_A / iqref_A / ia_A | currents | int16 mA |
+| iq_A / id_A / iqref_A | currents | int16 mA |
 | sector | Hall sector | int16 |
+| vq_V | Vq command | int16 mV |
+| omegaref_rad_s | speed-loop ω_ref (physical frame) | int16 rad/s |
+
+Build with `-DFOC_BBOX_ENABLE=1`; add `-DBBOX_DECIM=10` for a 4 kHz, 4.1 s
+capture (speed-loop work) instead of 40 kHz / 0.41 s. Pass `--map` for the
+build you flashed.
 
 Requires: python3 with numpy, pandas, plotly (all already installed);
 STM32CubeIDE's bundled STM32_Programmer_CLI.

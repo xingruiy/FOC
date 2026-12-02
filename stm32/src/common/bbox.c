@@ -8,7 +8,7 @@
 #include "hall/hall.h"
 #include <math.h>
 
-#define BBOX_CH     8u
+#define BBOX_CH     9u
 #define BBOX_MAGIC  0x31584242u   /* "BBX1" little-endian */
 
 /* Header layout is decoded by tools/bbox/bbox_dump.py — keep in lockstep. */
@@ -28,7 +28,7 @@ typedef struct {
 
 /* Global (not static) so the symbol appears in the .map for the dump script. */
 Bbox g_bbox = { .hdr = { .magic = BBOX_MAGIC, .len = BBOX_LEN,
-                         .nch = BBOX_CH, .tick_hz = 40000u } };
+                         .nch = BBOX_CH, .tick_hz = 40000u / BBOX_DECIM } };
 
 static volatile uint32_t s_trig_req;   /* set by bbox_trigger(), any context */
 static uint32_t          s_post_left;  /* run-on countdown (ISR-only)        */
@@ -52,10 +52,15 @@ static inline int16_t sat16(float v)
     return (int16_t)lrintf(v);
 }
 
-void bbox_sample(float iq, float id, float iq_ref, float ia)
+void bbox_sample(float iq, float id, float iq_ref, float omega_ref)
 {
     uint32_t st = g_bbox.hdr.state;
     if (st != BBOX_ARMED && st != BBOX_TRIGGERED) return;
+#if BBOX_DECIM > 1
+    static uint32_t s_dec;
+    if (++s_dec < BBOX_DECIM) return;
+    s_dec = 0u;
+#endif
 
     float omega = hall_get_omega_hat();
     int16_t *s  = g_bbox.samp[g_bbox.hdr.widx];
@@ -67,8 +72,8 @@ void bbox_sample(float iq, float id, float iq_ref, float ia)
     s[4] = sat16(id     * CAN_CURRENT_SCALE);
     s[5] = sat16(iq_ref * CAN_CURRENT_SCALE);
     s[6] = (int16_t)hall_get_sector();
-    (void)ia;
     s[7] = sat16(foc_get_vq_cmd() * 1000.0f);
+    s[8] = sat16(omega_ref);
 
     g_bbox.hdr.widx = (g_bbox.hdr.widx + 1u) % BBOX_LEN;
     if (g_bbox.hdr.nsamp < BBOX_LEN) g_bbox.hdr.nsamp++;

@@ -78,6 +78,7 @@ static volatile float    s_innov_last, s_innov_max;   /* rad; max keeps sign  */
 static volatile float    s_innov_by_sector[8];
 static volatile uint32_t s_innov_count;
 #endif
+static uint32_t          s_ticks_since_edge;          /* observer ticks since last edge */
 static bool              s_was_stale = true;          /* skip 1st edge after hold */
 static bool              s_need_speed_seed;           /* 2nd edge has valid period */
 
@@ -223,6 +224,7 @@ void hall_observer_update(float dt)
      * instead of snapping, so both stay continuous and ω̂ smoothly tracks. */
     if (s_edge_seq != s_obs_seq) {
         s_obs_seq = s_edge_seq;
+        s_ticks_since_edge = 0u;
         float ref = s_edge_theta + s_angle_offset;
         if (s_was_stale) {
             /* First edge after a stale hold: the PLL integrator is empty and θ̂
@@ -260,7 +262,33 @@ void hall_observer_update(float dt)
         }
     }
 
+    /* Slow-down bound: with no edge for t the rotor cannot be turning faster than
+     * one nominal sector per t. Caps ω̂ (and so the speed-loop feedback) as soon
+     * as the rotor slows, instead of holding the last edge speed until the
+     * HALL_STALE_MS timeout. */
+    if (s_ticks_since_edge < 0xFFFFFFFFu) s_ticks_since_edge++;
+    {
+        float bound = M_PI_OVER_3_F / ((float)s_ticks_since_edge * dt);
+        if (s_omega_hat >  bound) s_omega_hat =  bound;
+        if (s_omega_hat < -bound) s_omega_hat = -bound;
+    }
+
     s_theta_hat += s_omega_hat * dt;
+
+    /* Sector clamp: θ̂ may not extrapolate past the next boundary in the
+     * direction of travel until that edge arrives. Unclamped, a stalling rotor
+     * let θ̂ run up to 90° ahead, which turned the current vector onto the
+     * d-axis (no torque) and held the motor stuck at low speed. */
+    if (s_omega_hat != 0.0f) {
+        uint8_t to = (s_omega_hat > 0.0f) ? s_next_ccw[s_sector] : s_next_cw[s_sector];
+        if (to >= 1u && to <= 6u) {
+            float bnd  = s_boundary[s_sector][to] + s_angle_offset;
+            float over = wrap_pi(s_theta_hat - bnd);
+            if ((s_omega_hat > 0.0f && over > 0.0f && over < M_PI_OVER_3_F) ||
+                (s_omega_hat < 0.0f && over < 0.0f && over > -M_PI_OVER_3_F))
+                s_theta_hat = bnd;
+        }
+    }
     s_theta_hat  = fmodf(s_theta_hat, M_TWOPI_F);
     if (s_theta_hat < 0.0f) s_theta_hat += M_TWOPI_F;
 }

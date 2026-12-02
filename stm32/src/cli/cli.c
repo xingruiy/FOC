@@ -167,8 +167,18 @@ static void cmd_vout(void)
 }
 #endif
 
+extern volatile uint32_t g_adc_isr_tim1;
 static void cmd_adc(void)
 {
+    uint32_t mn = 0xFFFFFFFFu, mx = 0u;
+    for (int i = 0; i < 2000; i++) {           /* ~ many ISR periods */
+        uint32_t v = g_adc_isr_tim1;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    cli_printf("  ADC ISR entry: TIM1 CNT %lu..%lu dir=%s (ARR 2500, peak→down)\r\n",
+               (unsigned long)(mn & 0xFFFFu), (unsigned long)(mx & 0xFFFFu),
+               (mx & 0x10000u) ? ((mn & 0x10000u) ? "down" : "mixed") : "up");
     cli_printf(
         "  A1.JDR1=%u  A2.JDR1=%u  (raw: phase A, phase B)\r\n"
         "  off_a=%.1f  off_b=%.1f  off_c=%.1f  (counts)\r\n",
@@ -534,7 +544,7 @@ static void cmd_cal(void)
     }
 #endif
     if (!foc_recalibrate()) {
-        cli_print("  error: calibration timed out (no ADC conversions — check TIM1/ADC)\r\n");
+        cli_print("  error: calibration failed (rotor turning, or no ADC conversions — check TIM1/ADC)\r\n");
         return;
     }
     cli_printf("  offsets: a=%.1f b=%.1f c=%.1f\r\n",

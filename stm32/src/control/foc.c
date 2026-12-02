@@ -138,6 +138,17 @@ static bool calibrate_offsets(void)
     int32_t sum_a = 0, sum_b = 0;
     const int N = 128;
 
+    /* Sample with the bridge switching at 50 % duty (zero line-to-line volts),
+     * the state the current loop sees at zero current. The DRV8316 CSA senses
+     * the low-side FETs and only reads its true zero while they conduct: with
+     * MOE off (all FETs off) phase A read ~210 counts (~18 mA) high on
+     * foc_shield, which the loop turned into a DC phase current — a once-per-
+     * electrical-rev torque ripple as big as this motor's friction. The rotor
+     * must be at rest (callers check), else back-EMF drives braking current. */
+    set_neutral_duty();
+    TIM1->BDTR |= TIM_BDTR_MOE;
+    HAL_Delay(3);                      /* CSA settles after the FETs switch */
+
     HAL_ADCEx_InjectedStart(&hadc2);   /* slave first (no IT) */
     HAL_ADCEx_InjectedStart(&hadc1);   /* master, external TRGO trigger */
 
@@ -150,6 +161,7 @@ static bool calibrate_offsets(void)
             if ((HAL_GetTick() - t0) >= 50u) {                           /* timeout */
                 HAL_ADCEx_InjectedStop(&hadc1);
                 HAL_ADCEx_InjectedStop(&hadc2);
+                TIM1->BDTR &= ~TIM_BDTR_MOE;
                 return false;                        /* calibration timed out */
             }
         }
@@ -160,6 +172,7 @@ static bool calibrate_offsets(void)
 
     HAL_ADCEx_InjectedStop(&hadc1);
     HAL_ADCEx_InjectedStop(&hadc2);
+    TIM1->BDTR &= ~TIM_BDTR_MOE;
 
     s.offset_a = (float)(sum_a / N);
     s.offset_b = (float)(sum_b / N);
@@ -205,8 +218,8 @@ void foc_init(void)
     start_pwm_channels();
     set_neutral_duty();
 
-    /* Calibrate with MOE disabled — TIM1 TRGO runs but outputs are idle.
-     * (A timeout here leaves offsets at 0; the 40 kHz loop is started by main.) */
+    /* Calibrate at neutral duty (see calibrate_offsets). A timeout here leaves
+     * offsets at 0; the 40 kHz loop is started by main. */
     (void)calibrate_offsets();
 }
 
@@ -333,7 +346,9 @@ void foc_set_ki(float ki)
 
 bool foc_recalibrate(void)
 {
-    /* Requires FOC disabled; caller must verify */
+    /* Requires FOC disabled; caller must verify. The bridge is switched on for
+     * the measurement, so refuse while the rotor turns. */
+    if (hall_get_omega_e() != 0.0f) return false;
     HAL_ADCEx_InjectedStop(&hadc1);
     HAL_ADCEx_InjectedStop(&hadc2);
     bool ok = calibrate_offsets();
@@ -745,7 +760,7 @@ static void foc_current_loop(void)
      * values written by whichever control branch ran. */
     hall_observer_update(PWM_DT_S);
 #if FOC_DEBUG_ENABLE && FOC_BBOX_ENABLE
-    bbox_sample(s.iq, s.id, s.iq_ref, ia);
+    bbox_sample(s.iq, s.id, s.iq_ref, s.omega_ref);
 #endif
 
     /* Software overcurrent backstop. The DRV8316 hardware OCP is the last line of
@@ -983,6 +998,10 @@ static void foc_current_loop(void)
 /* ------------------------------------------------------------------ */
 /* HAL weak callback overrides                                          */
 /* ------------------------------------------------------------------ */
+
+/* ADC-timing probe: TIM1 CNT (| DIR<<16) at ADC ISR entry, written by the BSP's
+ * ADC_IRQHandler; shown by CLI `adc`. */
+volatile uint32_t g_adc_isr_tim1;
 
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
 {

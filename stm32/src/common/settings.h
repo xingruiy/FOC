@@ -108,8 +108,16 @@
  * (delay compensation on). Deliberately a mild underestimate — overcompensation
  * causes zero-crossing oscillation; undercompensation just leaves residual
  * distortion. Set to 0 to disable. Below DT_COMP_I_TH_A the correction tapers
- * linearly through zero so measurement noise cannot chatter the sign. */
-#define DT_COMP_T_S             0.5e-6f
+ * linearly through zero so measurement noise cannot chatter the sign.
+ *
+ * Off by default: with correct current sampling (centred ADC train), the taper
+ * slope DT_COMP_V/DT_COMP_I_TH_A ≈ 9.6 Ω exceeds this motor's Rs (~5 Ω), so
+ * near zero current it acts as a net negative resistance and the current loop
+ * limit-cycles at ~1.45 kHz, ±90 mA (measured on foc_shield, 2026-12-01). Re-
+ * enable only with I_TH large enough that DT_COMP_V/I_TH < Rs. */
+#ifndef DT_COMP_T_S
+#define DT_COMP_T_S             0.0f       /* was 0.5e-6f; see above */
+#endif
 #define DT_COMP_V               (VBUS_V * DT_COMP_T_S * 40000.0f)      /* ≈0.48 V */
 #define DT_COMP_I_TH_A          0.05f
 
@@ -123,7 +131,11 @@
 /* Speed PI — outer cascaded loop, runs at PWM rate / SPEED_LOOP_DIV.
  * Output is an Iq current command (A), clamped to ±MOTOR_CURRENT_LIMIT_A so the
  * pid_update() integral clamp also bounds the commanded current.
- * Tyreus–Luyben tuning rule. Re-run `stune` if load/inertia changes. */
+ * Tyreus–Luyben tuning rule. Re-run `stune` if load/inertia changes.
+ * TODO re-tune after the ADC-timing / offset-cal fixes: currents read low before
+ * them, so these gains were found on a different effective plant. For reference,
+ * foc_shield with the bare motor settled on Kp 0.00015, Ki 0.003 (2026-12-01);
+ * the Hall speed feedback lags ~one sector, which caps the crossover. */
 #define SPEED_KP                0.00038f     /* A per (elec rad/s)        */
 #define SPEED_KI                0.00115f     /* A per (elec rad/s) per s  */
 #define SPEED_LOOP_DIV          40U         /* 40 kHz / 40 = 1 kHz loop  */
@@ -260,15 +272,20 @@
 #define FOC_BBOX_ENABLE         0
 #endif
 
-/* Black box: 8 int16 channels sampled every 40 kHz tick into RAM_D1.
- * 8 ch × 2 B × BBOX_LEN = 256 KB ≈ 0.41 s of lossless history. */
+/* Black box: 9 int16 channels sampled every 40 kHz tick into RAM_D1.
+ * 9 ch × 2 B × BBOX_LEN = 288 KB ≈ 0.41 s of lossless history. */
 #define BBOX_LEN                16384U
+/* Record every BBOX_DECIM-th tick: 1 = lossless 40 kHz (0.41 s), 10 = 4 kHz
+ * (4.1 s, enough for speed-loop steps). */
+#ifndef BBOX_DECIM
+#define BBOX_DECIM              1U
+#endif
 #define BBOX_POST_TRIG          (BBOX_LEN / 4U)  /* run-on after trigger      */
-/* Auto-freeze when |ω̂| exceeds this (rad/s elec). Vbus-feasible max is
- * ~13.8 V / Ke ≈ 930 rad/s; normal running speeds are <100 rad/s, so a trip
- * just above the physical ceiling freezes the capture at the instant of
- * overspeed — keeping the standstill→runaway onset in the pre-trigger window. */
-#define BBOX_TRIP_OMEGA         950.0f
+/* Auto-freeze when |ω̂| exceeds this (rad/s elec). The measured no-load ceiling
+ * at 24 V is ~1750 rad/s (16.7k RPM; λ ≈ 7.4 mV·s/rad), so a trip just above it
+ * freezes the capture at the instant of overspeed — keeping the standstill→
+ * runaway onset in the pre-trigger window. */
+#define BBOX_TRIP_OMEGA         1850.0f
 
 /* Status flag bits (byte 0 of CAN_ID_STATUS). */
 #define CAN_FLAG_ENABLED        (1U << 0)

@@ -57,7 +57,10 @@ void bsp_gpio_init(void)
 static void adc_common(ADC_HandleTypeDef *h, ADC_TypeDef *inst)
 {
   h->Instance = inst;
-  h->Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV4;   /* PLL2 200 MHz / 4 */
+  /* Kernel clock is PLL2P = 100 MHz; H7 rev V halves it internally, so DIV1 gives
+   * f_ADC = 50 MHz (the max). At DIV4 (12.5 MHz) the 8x-oversampled 16-bit train
+   * took ~11 µs and ran far past the low-side window the DRV8316 CSA needs. */
+  h->Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV1;
   h->Init.Resolution = ADC_RESOLUTION_16B;
   h->Init.ScanConvMode = ADC_SCAN_DISABLE;
   h->Init.EOCSelection = ADC_EOC_SINGLE_CONV;
@@ -89,10 +92,10 @@ static void adc_injected(ADC_HandleTypeDef *h, uint32_t channel, uint32_t trig)
   c.InjectedRank = ADC_INJECTED_RANK_1;
   /* 8.5 ADC cycles = 170 ns @ 50 MHz. 1.5 cycles (30 ns) is too short for
    * full 16-bit settling even from the DRV8316's buffered CSA output. The
-   * 8x-oversampled conversion train grows to ~2.7 µs, which still fits well
-   * inside the low-side window around the counter peak at FOC duty cycles
-   * (~50% → ±6.25 µs); only block mode near BLOCK_DUTY_MAX clips the tail,
-   * and those samples feed only the OC backstop/telemetry. */
+   * 8x-oversampled conversion train is ~2.7 µs; TIM1 CH4 centres it on the
+   * counter peak (all low sides on), so it averages out the PWM ripple and
+   * stays inside the low-side window up to ~85% duty. Only block mode near
+   * BLOCK_DUTY_MAX clips it; those samples feed only the OC backstop/telemetry. */
   c.InjectedSamplingTime = ADC_SAMPLETIME_8CYCLES_5;
   c.InjectedSingleDiff = ADC_SINGLE_ENDED;
   c.InjectedOffsetNumber = ADC_OFFSET_NONE;
@@ -166,8 +169,15 @@ void bsp_spi1_init(void)
     Error_Handler();
 }
 
-/* TIM1: 40 kHz center-aligned complementary 3-phase PWM (200 MHz / (2*2500)),
- * CH4 @ 2450 generates the ADC injected trigger via TRGO */
+/* TIM1: 40 kHz center-aligned complementary 3-phase PWM (200 MHz / (2*2500)).
+ * CH4 (PWM2, so OC4REF rises on the up-count at CCR4) drives TRGO → ADC injected
+ * trigger. ADC_TRIG_CCR4 starts the ~2.7 µs conversion train early enough that
+ * its midpoint sits on the counter peak, the centre of the low-side window,
+ * where the PWM ripple crosses its mean (sampling off-centre biases Iq by
+ * Δt·e/L). Check with `adc`: ISR entry should be ~2190 on the down-count. */
+#ifndef ADC_TRIG_CCR4
+#define ADC_TRIG_CCR4 2220U
+#endif
 void bsp_tim1_init(void)
 {
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -209,7 +219,8 @@ void bsp_tim1_init(void)
     Error_Handler();
   if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
     Error_Handler();
-  sConfigOC.Pulse = 2450;
+  sConfigOC.OCMode = TIM_OCMODE_PWM2;
+  sConfigOC.Pulse = ADC_TRIG_CCR4;
   if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
     Error_Handler();
   sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;

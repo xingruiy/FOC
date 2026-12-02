@@ -97,6 +97,8 @@ def decode(raw):
         "sector":      ordered[:, 6],
         "vq_V":        ordered[:, 7] / 1000.0,
     })
+    if nch > 8:
+        df["omegaref_rad_s"] = ordered[:, 8].astype(float)
     return df, state, triggered
 
 

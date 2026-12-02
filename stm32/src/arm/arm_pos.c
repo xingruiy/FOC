@@ -125,12 +125,16 @@ bool arm_pos_set_target_deg(float target_deg)
 
 void arm_pos_stop(void)
 {
+    /* Release the drive only if this controller owned it. CLI `spd`/`iq` call
+     * this first; stopping unconditionally reset the speed loop (integrator and
+     * ramp) on every new `spd`, so each step dropped the friction torque. */
+    bool owned = s.active || s.auto_enabled;
     s.active = false;
     s.status = ARM_POS_IDLE;
     s.output_rpm = 0.0f;
     s.settle_ms = 0u;
     s.integral = 0.0f;
-    stop_drive();
+    if (owned) stop_drive();
 }
 
 void arm_pos_poll(void)

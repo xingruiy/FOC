@@ -24,8 +24,10 @@ void SysTick_Handler(void)
 }
 
 /* ADC1 and ADC2 share one vector; master first so the 40 kHz loop reads both JDRs */
+extern volatile uint32_t g_adc_isr_tim1;   /* foc.c: TIM1 CNT | DIR<<16 at ISR entry */
 void ADC_IRQHandler(void)
 {
+  g_adc_isr_tim1 = TIM1->CNT | ((TIM1->CR1 & TIM_CR1_DIR) ? 0x10000u : 0u);
   HAL_ADC_IRQHandler(&hadc1);
   HAL_ADC_IRQHandler(&hadc2);
 }
