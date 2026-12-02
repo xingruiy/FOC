@@ -295,8 +295,8 @@
 #define ARM_GEARBOX_RATIO      297.0f   /* motor rev per gearbox output rev  */
 #define ARM_TOTAL_RATIO          0.0f   /* motor rev per ARM rev; 0 = unknown */
 #define ARM_RPM_TO_DPS(r)       ((r) * 6.0f / ARM_TOTAL_RATIO)  /* ratio > 0 */
-#define ARM_POS_MIN_DEG        -20.0f   /* arm deg, encoder total from zero  */
-#define ARM_POS_MAX_DEG         20.0f
+#define ARM_POS_MIN_DEG        -30.0f   /* arm deg, encoder total from zero  */
+#define ARM_POS_MAX_DEG         30.0f
 #define ARM_POS_DEF_RPM       8000.0f   /* speed cap when none is commanded  */
 #define ARM_POS_MAX_RPM      16000.0f   /* gearbox input limit; the 24 V bus
                                          * runs out of volts near 8900 RPM   */
